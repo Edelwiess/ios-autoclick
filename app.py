@@ -36,6 +36,15 @@ def wda_ok():
         return False
 
 
+def mjpeg_ok():
+    """视频流真的有数据（端口在监听不代表转发有效）。"""
+    try:
+        with requests.get("http://localhost:9100", stream=True, timeout=3) as r:
+            return r.ok and len(next(r.iter_content(1024), b"")) > 0
+    except Exception:
+        return False
+
+
 class Wda:
     """负责：找手机 → 挂开发者镜像 → 启动 WDA → 转发 8100/9100 端口。"""
 
@@ -53,46 +62,71 @@ class Wda:
         self.procs.append(p)
         return p
 
+    def kill_ios(self, pattern):
+        """结束命令行匹配 pattern 的 ios.exe（包括上次程序被强关后遗留的进程）。"""
+        cmd = ("Get-CimInstance Win32_Process -Filter \"Name='ios.exe'\" | "
+               f"Where-Object CommandLine -match '{pattern}' | "
+               "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+        self.run("powershell", "-NoProfile", "-Command", cmd, timeout=30)
+
+    def restart_forwards(self):
+        # 手机重插/重连后，旧的转发进程端口还在监听，但已连不到手机，必须重建
+        self.kill_ios("forward")
+        self.spawn("fwd8100", IOS, "forward", "8100", "8100")
+        self.spawn("fwd9100", IOS, "forward", "9100", "9100")
+
+    def wait_ready(self, seconds, runwda=None):
+        for _ in range(seconds):
+            if wda_ok() and mjpeg_ok():
+                return True
+            if runwda and runwda.poll() is not None:
+                return False
+            time.sleep(1)
+        return False
+
     def connect(self):
-        if wda_ok() and port_open(9100):
-            self.log("WDA 已在运行，直接使用")
+        if wda_ok() and mjpeg_ok():
+            self.log("✓ WDA 已在运行，直接使用")
             return True
         _, out = self.run(IOS, "list")
         if '"deviceList":[]' in out.replace(" ", "") or "deviceList" not in out:
             self.log("没找到手机：请用数据线连接、解锁，并在手机上点“信任此电脑”")
             return False
-        if not wda_ok():
-            _, out = self.run(IOS, "apps", "--list")
-            bid = next((ln.split()[0] for ln in out.splitlines()
-                        if "WebDriverAgentRunner" in ln or "xctrunner" in ln), None)
-            if not bid:
-                self.log("手机上没装 WebDriverAgent：请用 Sideloadly 安装 WebDriverAgent.ipa")
-                return False
-            self.log("挂载开发者镜像…")
-            self.run(PY, "-m", "pymobiledevice3", "mounter", "auto-mount", timeout=300)
-            self.log(f"启动 WDA ({bid})…")
-            runwda = self.spawn("wda", IOS, "runwda", f"--bundleid={bid}", f"--testrunnerbundleid={bid}",
-                                "--xctestconfig=WebDriverAgentRunner.xctest")
-            if not port_open(8100):
-                self.spawn("fwd8100", IOS, "forward", "8100", "8100")
+
+        # 1) WDA 可能还活着，只是端口转发失效：先重建转发
+        self.log("重建端口转发…")
+        self.restart_forwards()
+        if self.wait_ready(6):
+            self.log("✓ 手机已连接")
+            return True
+
+        # 2) 重启 WDA
+        _, out = self.run(IOS, "apps", "--list")
+        bid = next((ln.split()[0] for ln in out.splitlines()
+                    if "WebDriverAgentRunner" in ln or "xctrunner" in ln), None)
+        if not bid:
+            self.log("手机上没装 WebDriverAgent：请用 Sideloadly 安装 WebDriverAgent.ipa")
+            return False
+        self.kill_ios("runwda")
+        self.log("挂载开发者镜像…")
+        self.run(PY, "-m", "pymobiledevice3", "mounter", "auto-mount", timeout=300)
+        self.log(f"启动 WDA ({bid})…")
+        runwda = self.spawn("wda", IOS, "runwda", f"--bundleid={bid}", f"--testrunnerbundleid={bid}",
+                            "--xctestconfig=WebDriverAgentRunner.xctest")
+        time.sleep(3)
+        self.restart_forwards()
+        if self.wait_ready(60, runwda):
+            self.log("✓ 手机已连接")
+            return True
+
+        tail = open(os.path.join(HERE, "wda.log"), encoding="utf-8", errors="replace").read()
+        last = tail.strip().splitlines()[-1][:300] if tail.strip() else "(空)"
+        if runwda.poll() is not None and ("Failed running WDA" in tail or "failed to launch" in tail):
+            self.log("✗ WDA 启动被拒：可能是免费签名已过期（7 天），请用 Sideloadly 重新安装；"
+                     "或证书未信任（设置→通用→VPN与设备管理）；或手机锁屏了。")
         else:
-            runwda = None
-        if not port_open(9100):
-            self.spawn("fwd9100", IOS, "forward", "9100", "9100")
-        for _ in range(60):
-            if wda_ok() and port_open(9100):
-                self.log("✓ 手机已连接")
-                return True
-            if runwda and runwda.poll() is not None:
-                break
-            time.sleep(1)
-        tail = open(os.path.join(HERE, "wda.log"), encoding="utf-8", errors="replace").read()[-600:]
-        hint = ""
-        if "pid" in tail or "launch" in tail:
-            hint = ("WDA 启动被拒：可能是免费签名已过期（7 天），请用 Sideloadly 重新安装；"
-                    "或证书未信任（设置→通用→VPN与设备管理）；或手机锁屏了。")
-        self.log("✗ 连接失败。" + hint)
-        self.log("WDA 日志末尾：" + tail.strip().splitlines()[-1][:300] if tail.strip() else "")
+            self.log("✗ 连接超时：请确认手机已解锁、亮屏，然后再点一次「连接手机」。")
+        self.log("WDA 日志末尾：" + last)
         return False
 
     def close(self):
@@ -140,7 +174,7 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.pump()
         self.qlog("插上手机并解锁，点「连接手机」。")
-        if wda_ok() and port_open(9100):
+        if wda_ok() and mjpeg_ok():
             self.set_connected(True)
 
     # ---------- 日志 ----------
