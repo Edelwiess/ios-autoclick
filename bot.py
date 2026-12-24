@@ -30,6 +30,7 @@ SKILL = (129, 849)                                                # 左下角技
 SKILL_BOX_PX = (310, 2470, 465, 2625)                             # 技能卡区域（原图像素 x0,y0,x1,y1）
 SKILL_READY_SAT = 45                                              # 饱和度 > 此值 = 技能就绪（彩色）
 SKILL_COOLDOWN = 8                                                # 点完技能后多少秒内不再点
+PREBATTLE_GRACE = 45                                              # 点 Battle 后多少秒内的未知界面算开战过场（VS、地图介绍）
 UNKNOWN_LIMIT = 90                                               # 连续这么多秒认不出界面就停
 
 # 模板：(文件, 期望位置附近的搜索区域 px x0,y0,x1,y1, 阈值)
@@ -37,6 +38,7 @@ TEMPLATES = {
     "confirm": ("confirm.png", (300, 2150, 1000, 2600), 0.85),
     "close":   ("close.png", (200, 2300, 1100, 2796), 0.85),     # 各种全屏弹窗底部的 Close
     "home":    ("battle.png", (200, 1700, 1100, 2150), 0.85),
+    "loading": ("loading.png", (100, 1100, 1190, 1700), 0.85),   # “The battle will begin soon!”
     "battle":  ("chat.png", (0, 2150, 300, 2450), 0.9),
 }
 
@@ -110,6 +112,7 @@ class Bot:
 
     def run(self, max_games):
         last_known, last_state, unknown_saved = time.time(), None, False
+        grace_until = 0   # 开战过场宽限期截止时间
         while not self.stop.is_set():
             img = self.frame()
             state, pos, score = self.detect(img)
@@ -117,6 +120,8 @@ class Bot:
                 self.log(f"界面: {state or '未知'}" + (f"  ({score:.2f})" if state else ""))
                 last_state = state
 
+            if state is None and time.time() < grace_until:
+                state = "loading"   # 开战前的 VS / 地图介绍等过场，图案每局不同，按时间窗口判定
             if state:
                 last_known, unknown_saved = time.time(), False
             elif not unknown_saved and time.time() - last_known > 10:
@@ -136,7 +141,10 @@ class Bot:
                     return
                 self.log(f"开始第 {self.games + 1} 局")
                 self.tap(*pos)
+                grace_until = time.time() + PREBATTLE_GRACE
                 self.wait(3)
+            elif state == "loading":
+                self.wait(1)
             elif state == "close":
                 self.log("关闭弹窗")
                 self.tap(*pos)
@@ -147,6 +155,7 @@ class Bot:
                 self.tap(*pos)
                 self.wait(3)
             elif state == "battle":
+                grace_until = 0
                 if self.snap and time.time() - self.last_snap > 15:   # 调试截图
                     os.makedirs(self.snap_dir, exist_ok=True)
                     cv2.imwrite(os.path.join(self.snap_dir, time.strftime("%H%M%S") + ".jpg"), img)
