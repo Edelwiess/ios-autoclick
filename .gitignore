@@ -1,0 +1,15 @@
+# 白名单：默认忽略一切，只放行源码和模板。
+# 截图 / 录制 / 日志 / 配对文件 / 第三方二进制都可能含设备 UDID、Apple 团队 ID、账号画面，不要提交。
+*
+!.gitignore
+!README.md
+!LICENSE
+!requirements.txt
+!setup.ps1
+!start-wda.ps1
+!app.py
+!bot.py
+!recorder.py
+!autoclick.py
+!templates/
+!templates/*.png
